@@ -10,4 +10,4 @@ jobs:
   validate:
     uses: zengyengine/.github/.github/workflows/independent-sdk-candidate.yml@b48c58ea5e86d65db8dfd4fda8f796d3b49a0680
     with:
-      sdk-commit: '050549ff193054657d67d77cae85a017ca447817'
+      sdk-commit: '1d3eb33cf47b7f06c29864e47dd2011ee73fe922'
