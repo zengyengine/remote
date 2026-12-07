@@ -1,0 +1,14 @@
+name: Prepare standalone package
+
+on:
+  push:
+    branches: [refac/package-extraction]
+    paths: ['.github/workflows/prepare-package.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  prepare:
+    uses: zengyengine/.github/.github/workflows/package-standalone.yml@9d934272c63dccf986638d7200b63f7b70a9e4e8
