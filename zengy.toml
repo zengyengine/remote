@@ -1,0 +1,5 @@
+name = "remote"
+[integration]
+registration = "static"
+module = "remote"
+entry = "module"

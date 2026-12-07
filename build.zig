@@ -23,3 +23,14 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run package tests");
     test_step.dependOn(&b.addRunArtifact(unit_tests).step);
 }
+
+/// Compose against the consuming project's single SDK instance.
+pub fn createZengyModule(b: *std.Build, package: *std.Build.Dependency, sdk: *std.Build.Dependency, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, selected: *const std.StringHashMapUnmanaged(*std.Build.Module)) *std.Build.Module {
+    _ = selected;
+    const module = b.createModule(.{ .root_source_file = package.path("src/remote.zig"), .target = target, .optimize = optimize, .link_libc = false });
+    module.addImport("engine", sdk.module("engine"));
+    module.addImport("dev_tools", sdk.module("dev_tools"));
+    module.addImport("picking", sdk.module("picking"));
+    module.addImport("log", sdk.module("log"));
+    return module;
+}
