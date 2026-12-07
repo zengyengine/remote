@@ -7,6 +7,7 @@
         .zengy = .{
             .url = "https://github.com/fhorray/zengy/archive/c8c3196e56936c32d9dcccb207420bc4074a95e3.tar.gz",
             .hash = "zengy-0.3.0-QXZEGqSwGwGjiVTyyy8qrcLb4qhV_kEXgdCg5Knw0p-0",
+            .lazy = true,
         },
     },
     .paths = .{ "build.zig", "build.zig.zon", "src", "tests", "README.md", "LICENSE" },

@@ -1,9 +1,10 @@
 const std = @import("std");
 
 pub fn build(b: *std.Build) void {
+    if (b.option(bool, "source-only", "Expose source files without resolving SDK dependencies") orelse false) return;
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
-    const sdk = b.dependency("zengy", .{ .target = target, .optimize = optimize, .@"sdk-only" = true });
+    const sdk = b.lazyDependency("zengy", .{ .target = target, .optimize = optimize, .@"sdk-only" = true }) orelse return;
     const module = b.addModule("remote", .{ .root_source_file = b.path("src/remote.zig"), .target = target, .optimize = optimize, .link_libc = false });
     module.addImport("engine", sdk.module("engine"));
     module.addImport("dev_tools", sdk.module("dev_tools"));
