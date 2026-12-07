@@ -1,0 +1,14 @@
+name: Import package sources
+
+on:
+  push:
+    branches: [refac/package-extraction]
+    paths: ['.github/workflows/import-package.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  import:
+    uses: zengyengine/.github/.github/workflows/package-snapshot.yml@b27dcd1b0de4ac699e3a36223c6086666b6a6489
