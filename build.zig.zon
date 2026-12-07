@@ -5,8 +5,8 @@
     .minimum_zig_version = "0.17.1",
     .dependencies = .{
         .zengy = .{
-            .url = "https://github.com/zengyengine/zengy/archive/050549ff193054657d67d77cae85a017ca447817.tar.gz",
-            .hash = "zengy-0.3.0-QXZEGsViXgPJM0k5kCw3c9297C_EvPA34Q7SEm09T3cm",
+            .url = "https://github.com/zengyengine/zengy/archive/1d3eb33cf47b7f06c29864e47dd2011ee73fe922.tar.gz",
+            .hash = "zengy-0.3.0-QXZEGhNQXwONayNs8ZGlqCs5HwBZmsakFdNP6ceOIqNs",
             .lazy = true,
         },
     },
