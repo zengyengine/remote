@@ -1,0 +1,7 @@
+name = "remote"
+version = "0.1.0"
+engine = "0.3.0"
+[integration]
+registration = "static"
+module = "remote"
+entry = "module"
