@@ -741,7 +741,7 @@ pub fn module() engine.Module {
     return .{
         .descriptor = .{
             .id = "official.remote",
-            .version = "0.1.0",
+            .version = "0.2.0",
             .provides_capabilities = &.{"engine.remote/1"},
             .required_capabilities = &.{},
         },

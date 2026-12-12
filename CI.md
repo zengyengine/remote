@@ -8,3 +8,5 @@ transitive dependency pins, plus coordinated engine and registry tests.
 Version-specific migration and publication workflows are retired.
 Follow the engine RELEASING.md for explicitly authorized publication;
 standalone CI does not authorize a release. No existing tags or pins change.
+
+The engine CLI smoke tests pin two revisions of this package by commit. Merge without rewriting them.
