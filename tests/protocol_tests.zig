@@ -48,6 +48,7 @@ const Fixture = struct {
         try self.app.registerModule(remote.module());
         inline for (plugins) |Plugin| try self.app.addPlugin(Plugin);
         try self.app.initialize();
+        self.service().enabled = true; // Off by default in ReleaseFast and ReleaseSmall.
         _ = try self.app.registerInspectableComponent(Enemy);
         try self.app.resources.insert(Settings, .{});
         try self.app.registerReflectedResource(Settings);

@@ -45,6 +45,7 @@ test "RemoteInspectorService inspects live ECS, mutates fields, and reads profil
     prof.endFrame(7_200_000);
 
     const rem = app.resources.get(remote.RemoteInspectorService).?;
+    rem.enabled = true; // Off by default in ReleaseFast and ReleaseSmall.
 
     // 1. List entities
     const list_res = try rem.handleRequest(&app, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"zengy/list_entities\"}", testing.allocator);
@@ -138,6 +139,7 @@ test "attached integration receives each valid edit once and drives list_panels"
     try app.initialize();
     const h = try setupHealth(&app);
     const rem = app.resources.get(remote.RemoteInspectorService).?;
+    rem.enabled = true; // Off by default in ReleaseFast and ReleaseSmall.
 
     var hooks = TestIntegration{};
     rem.setIntegration(.{ .context = &hooks, .edit_field = TestIntegration.edit, .visit_panels = TestIntegration.panels });
@@ -176,6 +178,7 @@ test "invalid edits never reach the integration and adapter errors do not fall b
     try app.initialize();
     const h = try setupHealth(&app);
     const rem = app.resources.get(remote.RemoteInspectorService).?;
+    rem.enabled = true; // Off by default in ReleaseFast and ReleaseSmall.
 
     var hooks = TestIntegration{};
     rem.setIntegration(.{ .context = &hooks, .edit_field = TestIntegration.edit });
@@ -209,6 +212,7 @@ test "developer protocol is read-only by default and exposes schemas, systems, a
     try app.initialize();
     const h = try setupHealth(&app);
     const rem = app.resources.get(remote.RemoteInspectorService).?;
+    rem.enabled = true; // Off by default in ReleaseFast and ReleaseSmall.
 
     const denied = try setReq(h.entity, "game.Health", "12.0");
     defer testing.allocator.free(denied);
@@ -237,6 +241,7 @@ test "remote protocol rejects oversized requests before parsing" {
     try app.registerModule(remote.module());
     try app.initialize();
     const rem = app.resources.get(remote.RemoteInspectorService).?;
+    rem.enabled = true; // Off by default in ReleaseFast and ReleaseSmall.
     rem.max_request_bytes = 4;
     const response = try rem.handleRequest(&app, "{ \"method\": \"world.spawn\" }", testing.allocator);
     defer testing.allocator.free(response);
@@ -269,6 +274,7 @@ test "world and scheduler mutations require explicit write access" {
     try app.registerModule(remote.module());
     try app.initialize();
     const rem = app.resources.get(remote.RemoteInspectorService).?;
+    rem.enabled = true; // Off by default in ReleaseFast and ReleaseSmall.
 
     const spawn_req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"world.spawn\"}";
     const blocked = try rem.handleRequest(&app, spawn_req, testing.allocator);
@@ -315,6 +321,7 @@ test "simulation control requires a host hook and forwards actions" {
     try app.registerModule(remote.module());
     try app.initialize();
     const rem = app.resources.get(remote.RemoteInspectorService).?;
+    rem.enabled = true; // Off by default in ReleaseFast and ReleaseSmall.
     const request = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"simulation.step\"}";
     const read_only = try rem.handleRequest(&app, request, testing.allocator);
     defer testing.allocator.free(read_only);

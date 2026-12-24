@@ -1,6 +1,7 @@
 //! Tests of the local HTTP transport over real loopback sockets.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const testing = std.testing;
 const engine = @import("engine");
 const remote = @import("remote");
@@ -83,7 +84,7 @@ test "http answers on the next frame and refuses browsers and strangers" {
     defer fx.deinit();
     const server = try remote.http.start(&fx.app, .{ .port = 0, .token = "s3cret", .allow_release = true, .allocator = testing.allocator });
     try testing.expectError(error.AlreadyRunning, remote.http.start(&fx.app, .{ .port = 0, .allow_release = true }));
-    fx.app.resources.get(remote.RemoteInspectorService).?.enabled = true;
+    fx.app.resources.get(remote.RemoteInspectorService).?.enabled = true; // Off by default in release builds.
     var buffer: [1024]u8 = undefined;
     const auth = "Host: localhost:1\r\nAuthorization: Bearer s3cret\r\n";
 
@@ -127,4 +128,63 @@ test "http times out when the app does not tick, and stops with the app" {
     var buffer: [512]u8 = undefined;
     _ = try fx.expect(server, false, try httpRequest(&buffer, "POST", "Host: 127.0.0.1\r\n", discover_body), "HTTP/1.1 504");
     // The server is still running here. The fixture's `deinit` has to stop it.
+}
+
+test "http bounds the requests per frame and the open connections" {
+    var fx: Fixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    const server = try remote.http.start(&fx.app, .{ .port = 0, .requests_per_frame = 1, .max_connections = 2, .allow_release = true, .allocator = testing.allocator });
+    const service = fx.app.resources.get(remote.RemoteInspectorService).?;
+    const io = fx.threaded.io();
+    var buffer: [512]u8 = undefined;
+    const request = try httpRequest(&buffer, "POST", "Host: localhost\r\n", discover_body);
+    var clients: [3]Client = undefined;
+    var group: std.Io.Group = .init;
+    defer group.cancel(io);
+    // The first two take every place and wait for a frame.
+    for (clients[0..2]) |*client| {
+        client.* = .{ .io = io, .port = server.port(), .request = request };
+        try group.concurrent(io, Client.run, .{client});
+    }
+    try waitFor(io, server, 2);
+    // The third is turned away although the app does not tick.
+    clients[2] = .{ .io = io, .port = server.port(), .request = request };
+    try group.concurrent(io, Client.run, .{&clients[2]});
+    var spins: u32 = 0;
+    while (!clients[2].done.load(.acquire)) : (spins += 1) {
+        if (spins > 5000) return error.TestTimedOut;
+        try io.sleep(.fromMilliseconds(1), .awake);
+    }
+    try testing.expectEqual(@as(usize, 0), clients[2].len);
+
+    const before = service.requests_handled;
+    try fx.app.tick(0.001);
+    try testing.expectEqual(before + 1, service.requests_handled);
+    try fx.app.tick(0.001);
+    try testing.expectEqual(before + 2, service.requests_handled);
+    try group.await(io);
+    for (clients[0..2]) |*client| try testing.expectStringStartsWith(client.response[0..client.len], "HTTP/1.1 200");
+}
+
+fn waitFor(io: std.Io, server: *remote.http.Server, count: usize) !void {
+    for (0..5000) |_| {
+        {
+            try server.mutex.lock(io);
+            defer server.mutex.unlock(io);
+            if (server.waiting.items.len == count) return;
+        }
+        try io.sleep(.fromMilliseconds(1), .awake);
+    }
+    return error.TestTimedOut;
+}
+
+test "release builds expose nothing unless the host asks for it" {
+    var fx: Fixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    const service = fx.app.resources.get(remote.RemoteInspectorService).?;
+    const checked = builtin.mode == .debug or builtin.mode == .safe;
+    try testing.expectEqual(checked, service.enabled);
+    if (!checked) try testing.expectError(error.RemoteDisabledInRelease, remote.http.start(&fx.app, .{ .port = 0 }));
 }
