@@ -1,12 +1,12 @@
 .{
     .name = .remote,
-    .version = "0.2.0",
+    .version = "0.3.0",
     .fingerprint = 0x5ab67fb25a1fc44a,
     .minimum_zig_version = "0.17.1",
     .dependencies = .{
         .zengy = .{
-            .url = "git+https://github.com/zengyengine/zengy#160ea68b662d0db84ccbff4069a739f285b156cb",
-            .hash = "zengy-0.4.0-QXZEGvgxlAOIqKjO0r2jvArGzBYvFeZquwIj2TOhyUeW",
+            .url = "git+https://github.com/zengyengine/zengy#b472c8cbad446bf519f349eb3650a888e54a997b",
+            .hash = "zengy-0.4.0-QXZEGqaurAOntSK3FumsNHNiTgrDv9obQGxT6qVBdh9z",
             .lazy = true,
         },
     },

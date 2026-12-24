@@ -144,6 +144,11 @@ test "attached integration receives each valid edit once and drives list_panels"
 
     const req = try setReq(h.entity, "game.Health", "5.0");
     defer testing.allocator.free(req);
+    const denied = try rem.handleRequest(&app, req, testing.allocator);
+    defer testing.allocator.free(denied);
+    try testing.expect(std.mem.indexOf(u8, denied, "-32010") != null);
+    try testing.expectEqual(@as(u32, 0), hooks.edits);
+    rem.permissions = .{ .edit_components = true };
     const res = try rem.handleRequest(&app, req, testing.allocator);
     defer testing.allocator.free(res);
     try testing.expect(std.mem.indexOf(u8, res, "\"ok\":true") != null);
@@ -174,6 +179,7 @@ test "invalid edits never reach the integration and adapter errors do not fall b
 
     var hooks = TestIntegration{};
     rem.setIntegration(.{ .context = &hooks, .edit_field = TestIntegration.edit });
+    rem.setReadOnly(false);
 
     const bad_type = try setReq(h.entity, "game.Health", "\"text\"");
     defer testing.allocator.free(bad_type);
@@ -336,4 +342,9 @@ test "simulation control requires a host hook and forwards actions" {
     defer testing.allocator.free(response);
     try testing.expect(std.mem.indexOf(u8, response, "\"ok\":true") != null);
     try testing.expectEqual(@as(u32, 1), counter);
+}
+
+test {
+    _ = @import("protocol_tests.zig");
+    _ = @import("http_tests.zig");
 }

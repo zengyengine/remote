@@ -1,15 +1,41 @@
 //! Remote JSON-RPC Inspector Protocol (`official.remote`).
 //!
-//! Exposes live ECS inspection, component editing, profiler pass timings,
-//! panel listing, and pointer focus over JSON-RPC 2.0 (`engine.remote/1`).
-//! Applications can attach an optional `RemoteIntegration` to route edits
-//! through their own history and to publish panel descriptions.
+//! `RemoteInspectorService` answers JSON-RPC 2.0 requests about a running app (`engine.remote/1`): ECS snapshots,
+//! reflected components and resources, relations, schedules, metrics, profiler frames, events and logs.
+//! `rpc.discover` lists the methods. Applications and plugins add their own with `registerMethod`.
+//!
+//! ### Safety
+//! - Clients can only read until the host grants `Permissions`.
+//! - The service answers nothing in ReleaseFast and ReleaseSmall builds unless the host sets `enabled`.
+//! - Requests run on the thread that calls `handleRequest`. Write methods fail while the app executes systems.
+//! - The package opens no socket by itself. `http.start` serves the protocol on the local machine on request.
+//!
+//! Applications can attach an optional `RemoteIntegration` to route edits through their own history and to publish
+//! panel descriptions.
 
 const std = @import("std");
 const engine = @import("engine");
 const dev_tools = @import("dev_tools");
 const picking = @import("picking");
 const log_pkg = @import("log");
+const builtin = @import("builtin");
+const methods_mod = @import("methods.zig");
+
+/// Permissions, method descriptors and the call object of method handlers.
+pub const protocol = @import("protocol.zig");
+/// Event subscriptions of remote clients.
+pub const feeds = @import("feeds.zig");
+/// Optional HTTP transport for local tools.
+pub const http = @import("http.zig");
+
+pub const Permissions = protocol.Permissions;
+pub const Permission = protocol.Permission;
+pub const MethodDescriptor = protocol.MethodDescriptor;
+pub const Call = protocol.Call;
+pub const ErrorCode = protocol.ErrorCode;
+
+/// Package version reported by `rpc.discover`.
+pub const version = "0.3.0";
 
 /// Owner ID used when registering `official.remote` services.
 pub const MODULE_OWNER_ID: u64 = 2044;
@@ -54,16 +80,123 @@ pub const RemoteIntegration = struct {
 
 pub const SimulationAction = enum { pause, resume_simulation, step };
 
+/// Handler of the 0.2 methods, which build the whole response themselves.
+const LegacyHandler = *const fn (service: *RemoteInspectorService, app: *engine.App, allocator: std.mem.Allocator, id: std.json.Value, params: ?std.json.Value) anyerror![]u8;
+
+/// One method of the package itself.
+pub const BuiltinMethod = struct {
+    name: []const u8,
+    description: []const u8,
+    /// Null for methods that only read.
+    permission: ?Permission = null,
+    handler: union(enum) { legacy: LegacyHandler, call: protocol.Handler },
+};
+
+/// Drops the parameters that a legacy handler does not take.
+fn legacy(comptime handler: anytype) @FieldType(BuiltinMethod, "handler") {
+    return .{ .legacy = struct {
+        fn run(service: *RemoteInspectorService, app: *engine.App, allocator: std.mem.Allocator, id: std.json.Value, params: ?std.json.Value) anyerror![]u8 {
+            return switch (@typeInfo(@TypeOf(handler)).@"fn".param_types.len) {
+                3 => handler(app, allocator, id),
+                4 => if (@typeInfo(@TypeOf(handler)).@"fn".param_types[0] == *RemoteInspectorService) handler(service, app, allocator, id) else handler(app, allocator, id, params),
+                5 => handler(service, app, allocator, id, params),
+                else => comptime unreachable,
+            };
+        }
+    }.run };
+}
+
+fn simulation(comptime action: SimulationAction) @FieldType(BuiltinMethod, "handler") {
+    return .{ .legacy = struct {
+        fn run(service: *RemoteInspectorService, app: *engine.App, allocator: std.mem.Allocator, id: std.json.Value, _: ?std.json.Value) anyerror![]u8 {
+            return handleSimulation(service, app, allocator, id, action);
+        }
+    }.run };
+}
+
+fn systemSwitch(comptime enabled: bool) @FieldType(BuiltinMethod, "handler") {
+    return .{ .legacy = struct {
+        fn run(_: *RemoteInspectorService, app: *engine.App, allocator: std.mem.Allocator, id: std.json.Value, params: ?std.json.Value) anyerror![]u8 {
+            return handleSetSystemEnabled(app, allocator, id, params, enabled);
+        }
+    }.run };
+}
+
+/// Every method of the package.
+pub const builtin_methods = [_]BuiltinMethod{
+    .{ .name = "rpc.discover", .description = "Lists methods, permissions and available features", .handler = .{ .call = methods_mod.discover } },
+    .{ .name = "world.snapshot", .description = "Entities with component values, in pages (cursor, limit, with, values)", .handler = .{ .call = methods_mod.worldSnapshot } },
+    .{ .name = "world.query", .description = "Entities and component names (schema, limit)", .handler = legacy(handleListEntities) },
+    .{ .name = "world.spawn", .description = "Creates an empty entity", .permission = .manage_entities, .handler = legacy(handleSpawn) },
+    .{ .name = "world.despawn", .description = "Destroys an entity (index, generation)", .permission = .manage_entities, .handler = legacy(handleDespawn) },
+    .{ .name = "world.insert_component", .description = "Adds a component with default values (index, generation, schema)", .permission = .manage_entities, .handler = legacy(handleInsertComponent) },
+    .{ .name = "world.remove_component", .description = "Removes a component (index, generation, schema)", .permission = .manage_entities, .handler = legacy(handleRemoveComponent) },
+    .{ .name = "type.list", .description = "Reflected components and resources", .handler = .{ .call = methods_mod.typeList } },
+    .{ .name = "type.describe", .description = "Fields, bounds and labels of a reflected type (name, kind)", .handler = .{ .call = methods_mod.typeDescribe } },
+    .{ .name = "component.get", .description = "Remote-visible fields of a component (entity, name)", .handler = .{ .call = methods_mod.componentGet } },
+    .{ .name = "component.patch", .description = "Changes properties of a component as one transaction (entity, name, changes)", .permission = .edit_components, .handler = .{ .call = methods_mod.componentPatch } },
+    .{ .name = "resource.get", .description = "Remote-visible fields of a resource (name)", .handler = .{ .call = methods_mod.resourceGet } },
+    .{ .name = "resource.patch", .description = "Changes properties of a resource as one transaction (name, changes)", .permission = .edit_resources, .handler = .{ .call = methods_mod.resourcePatch } },
+    .{ .name = "relation.list", .description = "Registered relations, the scene hierarchy included", .handler = .{ .call = methods_mod.relationList } },
+    .{ .name = "relation.get", .description = "Targets and sources of an entity in a relation (id, entity)", .handler = .{ .call = methods_mod.relationGet } },
+    .{ .name = "schema.list", .description = "Flat component schemas", .handler = legacy(handleListSchemas) },
+    .{ .name = "schema.describe", .description = "Fields of a flat component schema (name)", .handler = legacy(handleDescribeSchema) },
+    .{ .name = "scheduler.list_systems", .description = "Systems of every stage", .handler = legacy(handleListSystems) },
+    .{ .name = "scheduler.get_dependencies", .description = "Declared ordering of a system (name)", .handler = legacy(handleSystemDependencies) },
+    .{ .name = "scheduler.graph", .description = "Order, batches, access and edges of a stage (stage)", .handler = .{ .call = methods_mod.schedulerGraph } },
+    .{ .name = "scheduler.enable_system", .description = "Enables a system (name)", .permission = .control_systems, .handler = systemSwitch(true) },
+    .{ .name = "scheduler.disable_system", .description = "Disables a system (name)", .permission = .control_systems, .handler = systemSwitch(false) },
+    .{ .name = "metrics.get", .description = "Statistics and history of metrics (prefix, history)", .handler = .{ .call = methods_mod.metricsGet } },
+    .{ .name = "metrics.configure", .description = "Switches collection or sets an interval (name, enabled, interval_s)", .permission = .control_diagnostics, .handler = .{ .call = methods_mod.metricsConfigure } },
+    .{ .name = "profiler.frame", .description = "Spans of a completed frame (age)", .handler = .{ .call = methods_mod.profilerFrame } },
+    .{ .name = "profiler.systems", .description = "Run times of systems, slowest first (limit)", .handler = .{ .call = methods_mod.profilerSystems } },
+    .{ .name = "profiler.trace", .description = "Trace Event Format JSON of recent frames (frames)", .handler = .{ .call = methods_mod.profilerTrace } },
+    .{ .name = "profiler.configure", .description = "Starts, stops or clears span recording (enabled, reset)", .permission = .control_diagnostics, .handler = .{ .call = methods_mod.profilerConfigure } },
+    .{ .name = "events.subscribe", .description = "Starts collecting events for polling (name)", .handler = .{ .call = methods_mod.eventsSubscribe } },
+    .{ .name = "events.poll", .description = "Takes collected events (subscription, limit)", .handler = .{ .call = methods_mod.eventsPoll } },
+    .{ .name = "events.unsubscribe", .description = "Ends a subscription (subscription)", .handler = .{ .call = methods_mod.eventsUnsubscribe } },
+    .{ .name = "diagnostics.get_metrics", .description = "Entity, system and request counts", .handler = legacy(handleMetrics) },
+    .{ .name = "simulation.pause", .description = "Pauses the simulation", .permission = .control_simulation, .handler = simulation(.pause) },
+    .{ .name = "simulation.resume", .description = "Resumes the simulation", .permission = .control_simulation, .handler = simulation(.resume_simulation) },
+    .{ .name = "simulation.step", .description = "Runs one simulation step", .permission = .control_simulation, .handler = simulation(.step) },
+    .{ .name = "zengy/list_entities", .description = "Entities and component names", .handler = legacy(handleListAllEntities) },
+    .{ .name = "zengy/get_entity", .description = "Flat component values of an entity (index, generation)", .handler = legacy(handleGetEntity) },
+    .{ .name = "zengy/set_component_field", .description = "Changes one flat field (index, generation, schema, field, value)", .permission = .edit_components, .handler = legacy(handleSetField) },
+    .{ .name = "zengy/get_profiler", .description = "GPU pass times of the latest frame", .handler = legacy(handleGetProfiler) },
+    .{ .name = "zengy/list_panels", .description = "Panels published by the integration", .handler = legacy(handleListPanels) },
+    .{ .name = "zengy/get_focus", .description = "Focused and hovered entity", .handler = legacy(handleGetFocus) },
+    .{ .name = "zengy/get_logs", .description = "Retained log records", .handler = legacy(handleGetLogs) },
+};
+
 /// Remote inspector service handling JSON-RPC 2.0 inspection & mutation requests.
 pub const RemoteInspectorService = struct {
+    allocator: std.mem.Allocator,
+    /// Whether requests are answered at all. Off by default in ReleaseFast and ReleaseSmall builds, so a shipped game
+    /// exposes nothing unless its code turns this on.
+    enabled: bool = builtin.mode == .debug or builtin.mode == .safe,
     requests_handled: u64 = 0,
     integration: ?RemoteIntegration = null,
-    /// Mutations are denied until the host explicitly enables them.
-    read_only: bool = true,
+    /// What clients may change. Nothing until the host grants it.
+    permissions: Permissions = .none,
     max_request_bytes: usize = 1024 * 1024,
+    feeds: feeds.EventFeeds,
+    /// Methods added with `registerMethod`.
+    methods: std.ArrayList(MethodDescriptor) = .empty,
 
+    /// Creates a service. The `official.remote` module does this for its app.
+    pub fn init(allocator: std.mem.Allocator) RemoteInspectorService {
+        return .{ .allocator = allocator, .feeds = .{ .allocator = allocator } };
+    }
+
+    pub fn deinit(self: *RemoteInspectorService) void {
+        for (self.methods.items) |method| self.freeMethod(method);
+        self.methods.deinit(self.allocator);
+        self.feeds.deinit();
+    }
+
+    /// Grants every permission or none. Set `permissions` to grant single ones.
     pub fn setReadOnly(self: *RemoteInspectorService, read_only: bool) void {
-        self.read_only = read_only;
+        self.permissions = if (read_only) .none else .all;
     }
 
     /// Attaches (or replaces) the optional application integration.
@@ -76,6 +209,38 @@ pub const RemoteInspectorService = struct {
         self.integration = null;
     }
 
+    /// Adds a method. Fails with `error.DuplicateMethod` when the name is taken.
+    pub fn registerMethod(self: *RemoteInspectorService, method: MethodDescriptor) !void {
+        if (method.name.len == 0) return error.InvalidMethodName;
+        for (builtin_methods) |existing| if (std.mem.eql(u8, existing.name, method.name)) return error.DuplicateMethod;
+        for (self.methods.items) |existing| if (std.mem.eql(u8, existing.name, method.name)) return error.DuplicateMethod;
+        var owned = method;
+        owned.name = try self.allocator.dupe(u8, method.name);
+        errdefer self.allocator.free(owned.name);
+        owned.description = try self.allocator.dupe(u8, method.description);
+        errdefer self.allocator.free(owned.description);
+        try self.methods.append(self.allocator, owned);
+    }
+
+    /// Removes the methods of one owner and returns how many there were. Zero is ignored.
+    pub fn unregisterMethodsByOwner(self: *RemoteInspectorService, owner_id: u64) usize {
+        if (owner_id == 0) return 0;
+        const before = self.methods.items.len;
+        var i = before;
+        while (i > 0) {
+            i -= 1;
+            if (self.methods.items[i].owner_id != owner_id) continue;
+            self.freeMethod(self.methods.items[i]);
+            _ = self.methods.orderedRemove(i);
+        }
+        return before - self.methods.items.len;
+    }
+
+    fn freeMethod(self: *RemoteInspectorService, method: MethodDescriptor) void {
+        self.allocator.free(method.name);
+        self.allocator.free(method.description);
+    }
+
     /// Processes a JSON-RPC 2.0 request against `app` and returns an owned JSON response.
     pub fn handleRequest(
         self: *RemoteInspectorService,
@@ -84,75 +249,112 @@ pub const RemoteInspectorService = struct {
         allocator: std.mem.Allocator,
     ) ![]u8 {
         self.requests_handled = std.math.add(u64, self.requests_handled, 1) catch std.math.maxInt(u64);
-        if (json_req.len > self.max_request_bytes) return writeError(allocator, .{ .null = {} }, -32600, "Request too large");
+        if (!self.enabled) return writeError(allocator, .null, ErrorCode.disabled, "Remote service is disabled");
+        if (json_req.len > self.max_request_bytes) return writeError(allocator, .null, ErrorCode.invalid_request, "Request too large");
 
-        var parsed = std.json.parseFromSlice(std.json.Value, allocator, json_req, .{}) catch {
-            return allocator.dupe(u8, "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"Parse error\"}}");
+        var parsed = std.json.parseFromSlice(std.json.Value, allocator, json_req, .{}) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            return writeError(allocator, .null, ErrorCode.parse, "Parse error");
         };
         defer parsed.deinit();
 
         const root = parsed.value;
-        if (root != .object) {
-            return allocator.dupe(u8, "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"Invalid Request\"}}");
-        }
-
+        if (root != .object) return writeError(allocator, .null, ErrorCode.invalid_request, "Invalid Request");
         const id_val = root.object.get("id") orelse std.json.Value{ .null = {} };
-        const method_val = root.object.get("method") orelse {
-            return writeError(allocator, id_val, -32600, "Missing method");
-        };
-        if (method_val != .string) {
-            return writeError(allocator, id_val, -32600, "Invalid method");
-        }
-        const method = method_val.string;
+        const method_val = root.object.get("method") orelse return writeError(allocator, id_val, ErrorCode.invalid_request, "Missing method");
+        if (method_val != .string) return writeError(allocator, id_val, ErrorCode.invalid_request, "Invalid method");
         const params = root.object.get("params");
 
-        if (std.mem.eql(u8, method, "zengy/list_entities")) {
-            return handleListEntities(app, allocator, id_val, null);
-        } else if (std.mem.eql(u8, method, "world.query")) {
-            return handleListEntities(app, allocator, id_val, params);
-        } else if (std.mem.eql(u8, method, "zengy/get_entity")) {
-            return handleGetEntity(app, allocator, id_val, params);
-        } else if (std.mem.eql(u8, method, "zengy/set_component_field")) {
-            return handleSetField(self, app, allocator, id_val, params);
-        } else if (std.mem.eql(u8, method, "zengy/get_profiler")) {
-            return handleGetProfiler(app, allocator, id_val);
-        } else if (std.mem.eql(u8, method, "zengy/list_panels")) {
-            return handleListPanels(self.integration, app, allocator, id_val);
-        } else if (std.mem.eql(u8, method, "zengy/get_focus")) {
-            return handleGetFocus(app, allocator, id_val);
-        } else if (std.mem.eql(u8, method, "zengy/get_logs")) {
-            return handleGetLogs(app, allocator, id_val);
-        } else if (std.mem.eql(u8, method, "world.spawn")) {
-            return handleSpawn(self, app, allocator, id_val);
-        } else if (std.mem.eql(u8, method, "world.despawn")) {
-            return handleDespawn(self, app, allocator, id_val, params);
-        } else if (std.mem.eql(u8, method, "world.insert_component")) {
-            return handleInsertComponent(self, app, allocator, id_val, params);
-        } else if (std.mem.eql(u8, method, "world.remove_component")) {
-            return handleRemoveComponent(self, app, allocator, id_val, params);
-        } else if (std.mem.eql(u8, method, "schema.list")) {
-            return handleListSchemas(app, allocator, id_val);
-        } else if (std.mem.eql(u8, method, "schema.describe")) {
-            return handleDescribeSchema(app, allocator, id_val, params);
-        } else if (std.mem.eql(u8, method, "scheduler.list_systems")) {
-            return handleListSystems(app, allocator, id_val);
-        } else if (std.mem.eql(u8, method, "scheduler.get_dependencies")) {
-            return handleSystemDependencies(app, allocator, id_val, params);
-        } else if (std.mem.eql(u8, method, "scheduler.enable_system") or std.mem.eql(u8, method, "scheduler.disable_system")) {
-            return handleSetSystemEnabled(self, app, allocator, id_val, params, std.mem.eql(u8, method, "scheduler.enable_system"));
-        } else if (std.mem.eql(u8, method, "diagnostics.get_metrics")) {
-            return handleMetrics(self, app, allocator, id_val);
-        } else if (std.mem.eql(u8, method, "simulation.pause")) {
-            return handleSimulation(self, app, allocator, id_val, .pause);
-        } else if (std.mem.eql(u8, method, "simulation.resume")) {
-            return handleSimulation(self, app, allocator, id_val, .resume_simulation);
-        } else if (std.mem.eql(u8, method, "simulation.step")) {
-            return handleSimulation(self, app, allocator, id_val, .step);
+        for (&builtin_methods) |*method| {
+            if (!std.mem.eql(u8, method.name, method_val.string)) continue;
+            if (try self.refuse(app, allocator, id_val, method.permission)) |response| return response;
+            return switch (method.handler) {
+                .legacy => |handler| handler(self, app, allocator, id_val, params),
+                .call => |handler| self.runCall(app, allocator, id_val, params, null, handler, false),
+            };
         }
+        for (self.methods.items) |method| {
+            if (!std.mem.eql(u8, method.name, method_val.string)) continue;
+            if (try self.refuse(app, allocator, id_val, if (method.writes) .custom_methods else null)) |response| return response;
+            return self.runCall(app, allocator, id_val, params, method.context, method.handler, true);
+        }
+        return writeError(allocator, id_val, ErrorCode.method_not_found, "Method not found");
+    }
 
-        return writeError(allocator, id_val, -32601, "Method not found");
+    /// Response for a write that is not allowed now, or null when it may run.
+    fn refuse(self: *const RemoteInspectorService, app: *engine.App, allocator: std.mem.Allocator, id_val: std.json.Value, needed: ?Permission) !?[]u8 {
+        const permission = needed orelse return null;
+        if (self.permissions.isReadOnly()) return try writeError(allocator, id_val, ErrorCode.read_only, "Remote service is read-only");
+        if (!self.permissions.grants(permission)) {
+            var buffer: [96]u8 = undefined;
+            const message = std.fmt.bufPrint(&buffer, "Permission {s} is not granted", .{@tagName(permission)}) catch "Permission is not granted";
+            return try writeError(allocator, id_val, ErrorCode.permission_denied, message);
+        }
+        if (app.scheduler.isExecuting()) return try writeError(allocator, id_val, ErrorCode.app_busy, "The app is executing systems");
+        return null;
+    }
+
+    fn runCall(
+        self: *RemoteInspectorService,
+        app: *engine.App,
+        allocator: std.mem.Allocator,
+        id_val: std.json.Value,
+        params: ?std.json.Value,
+        context: ?*anyopaque,
+        handler: protocol.Handler,
+        check_output: bool,
+    ) ![]u8 {
+        var arena: std.heap.ArenaAllocator = .init(allocator);
+        defer arena.deinit();
+        var result: std.Io.Writer.Allocating = .init(arena.allocator());
+        var out: std.json.Stringify = .{ .writer = &result.writer };
+        var call: Call = .{ .service = self, .app = app, .allocator = arena.allocator(), .params = params, .out = &out };
+        handler(context, &call) catch |err| switch (err) {
+            error.RemoteCallFailed => return writeError(allocator, id_val, call.code, call.message),
+            // The result writer only fails when it cannot allocate.
+            error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
+            else => return writeError(allocator, id_val, ErrorCode.handler_failed, @errorName(err)),
+        };
+        const text = if (result.written().len == 0) "null" else result.written();
+        if (check_output and !try std.json.validate(arena.allocator(), text)) {
+            return writeError(allocator, id_val, ErrorCode.handler_failed, "The method did not write one JSON value");
+        }
+        var buf = std.ArrayList(u8).empty;
+        errdefer buf.deinit(allocator);
+        try buf.appendSlice(allocator, "{\"jsonrpc\":\"2.0\",\"id\":");
+        try appendIdJson(&buf, allocator, id_val);
+        try buf.appendSlice(allocator, ",\"result\":");
+        try buf.appendSlice(allocator, text);
+        try buf.append(allocator, '}');
+        return buf.toOwnedSlice(allocator);
     }
 };
+
+/// Adds a method for the plugin being started, and removes it with the plugin. Call it from the plugin's `start` hook:
+/// the `official.remote` module is ready by then, whatever the registration order.
+pub fn registerPluginMethod(app: *engine.App, method: MethodDescriptor) !void {
+    const service = app.resources.get(RemoteInspectorService) orelse return error.RemoteNotInstalled;
+    const owner_id = app.currentPluginOwnerId() orelse return error.NotBuildingPlugin;
+    var owned = method;
+    owned.owner_id = owner_id;
+    const first = for (service.methods.items) |existing| {
+        if (existing.owner_id == owner_id) break false;
+    } else true;
+    if (first) try app.registerPluginCleanup(app, removePluginMethods);
+    try service.registerMethod(owned);
+}
+
+fn removePluginMethods(raw: *anyopaque, owner_id: u64) void {
+    const app: *engine.App = @ptrCast(@alignCast(raw));
+    if (app.resources.get(RemoteInspectorService)) |service| _ = service.unregisterMethodsByOwner(owner_id);
+}
+
+/// Type id of a component by its schema or reflected name.
+pub fn componentTypeId(app: *engine.App, name: []const u8) ?engine.ComponentTypeId {
+    if (app.types.getByName(name)) |schema| return schema.component_type_id;
+    const info = app.introspection.find(.component, name) orelse return null;
+    return info.component_type_id;
+}
 
 fn appendIdJson(buf: *std.ArrayList(u8), allocator: std.mem.Allocator, id_val: std.json.Value) !void {
     switch (id_val) {
@@ -177,13 +379,7 @@ fn appendJsonString(buf: *std.ArrayList(u8), allocator: std.mem.Allocator, value
     try buf.append(allocator, '"');
 }
 
-fn checkWritable(service: *const RemoteInspectorService, allocator: std.mem.Allocator, id_val: std.json.Value) !?[]u8 {
-    if (!service.read_only) return null;
-    return try writeError(allocator, id_val, -32010, "Remote service is read-only");
-}
-
-fn handleSpawn(service: *const RemoteInspectorService, app: *engine.App, allocator: std.mem.Allocator, id_val: std.json.Value) ![]u8 {
-    if (try checkWritable(service, allocator, id_val)) |response| return response;
+fn handleSpawn(app: *engine.App, allocator: std.mem.Allocator, id_val: std.json.Value) ![]u8 {
     const entity = try app.world.spawn();
     var buf = std.ArrayList(u8).empty;
     errdefer buf.deinit(allocator);
@@ -195,8 +391,7 @@ fn handleSpawn(service: *const RemoteInspectorService, app: *engine.App, allocat
     return buf.toOwnedSlice(allocator);
 }
 
-fn handleDespawn(service: *const RemoteInspectorService, app: *engine.App, allocator: std.mem.Allocator, id_val: std.json.Value, params: ?std.json.Value) ![]u8 {
-    if (try checkWritable(service, allocator, id_val)) |response| return response;
+fn handleDespawn(app: *engine.App, allocator: std.mem.Allocator, id_val: std.json.Value, params: ?std.json.Value) ![]u8 {
     const entity = parseEntityFromParams(params) orelse return writeError(allocator, id_val, -32602, "Invalid entity params");
     if (!app.world.isAlive(entity)) return writeError(allocator, id_val, -32001, "Entity not alive");
     _ = try app.world.despawn(entity);
@@ -214,8 +409,7 @@ fn parseComponentTarget(app: *engine.App, params: ?std.json.Value) ?struct { ent
     return .{ .entity = entity, .type_id = schema.component_type_id, .schema = schema };
 }
 
-fn handleInsertComponent(service: *const RemoteInspectorService, app: *engine.App, allocator: std.mem.Allocator, id_val: std.json.Value, params: ?std.json.Value) ![]u8 {
-    if (try checkWritable(service, allocator, id_val)) |response| return response;
+fn handleInsertComponent(app: *engine.App, allocator: std.mem.Allocator, id_val: std.json.Value, params: ?std.json.Value) ![]u8 {
     const target = parseComponentTarget(app, params) orelse return writeError(allocator, id_val, -32602, "Invalid component params");
     if (!app.world.isAlive(target.entity)) return writeError(allocator, id_val, -32001, "Entity not alive");
     if (app.world.getRawConst(target.entity, target.type_id) != null) return writeError(allocator, id_val, -32004, "Component already present");
@@ -226,8 +420,7 @@ fn handleInsertComponent(service: *const RemoteInspectorService, app: *engine.Ap
     return writeResultOk(allocator, id_val);
 }
 
-fn handleRemoveComponent(service: *const RemoteInspectorService, app: *engine.App, allocator: std.mem.Allocator, id_val: std.json.Value, params: ?std.json.Value) ![]u8 {
-    if (try checkWritable(service, allocator, id_val)) |response| return response;
+fn handleRemoveComponent(app: *engine.App, allocator: std.mem.Allocator, id_val: std.json.Value, params: ?std.json.Value) ![]u8 {
     const target = parseComponentTarget(app, params) orelse return writeError(allocator, id_val, -32602, "Invalid component params");
     if (!app.world.isAlive(target.entity)) return writeError(allocator, id_val, -32001, "Entity not alive");
     if (app.world.getRawConst(target.entity, target.type_id) == null) return writeError(allocator, id_val, -32004, "Component not present");
@@ -286,7 +479,27 @@ fn handleDescribeSchema(app: *engine.App, allocator: std.mem.Allocator, id_val: 
         try appendJsonString(&buf, allocator, field.name);
         try buf.appendSlice(allocator, ",\"type\":");
         try appendJsonString(&buf, allocator, @tagName(field.field_type));
-        try buf.append(allocator, '}');
+        const rules = field.metadata;
+        if (rules.label) |label| {
+            try buf.appendSlice(allocator, ",\"label\":");
+            try appendJsonString(&buf, allocator, label);
+        }
+        if (rules.units) |units| {
+            try buf.appendSlice(allocator, ",\"units\":");
+            try appendJsonString(&buf, allocator, units);
+        }
+        if (rules.min) |min| try buf.print(allocator, ",\"min\":{d}", .{min});
+        if (rules.max) |max| try buf.print(allocator, ",\"max\":{d}", .{max});
+        if (rules.enum_values.len > 0) {
+            try buf.appendSlice(allocator, ",\"values\":{");
+            for (rules.enum_values, 0..) |entry, i| {
+                if (i > 0) try buf.append(allocator, ',');
+                try appendJsonString(&buf, allocator, entry.name);
+                try buf.print(allocator, ":{d}", .{entry.value});
+            }
+            try buf.append(allocator, '}');
+        }
+        try buf.print(allocator, ",\"writable\":{}}}", .{!rules.read_only and rules.editable});
     }
     try buf.appendSlice(allocator, "]}}");
     return buf.toOwnedSlice(allocator);
@@ -340,8 +553,7 @@ fn appendStringArray(buf: *std.ArrayList(u8), allocator: std.mem.Allocator, valu
     }
 }
 
-fn handleSetSystemEnabled(service: *const RemoteInspectorService, app: *engine.App, allocator: std.mem.Allocator, id_val: std.json.Value, params: ?std.json.Value, enabled: bool) ![]u8 {
-    if (try checkWritable(service, allocator, id_val)) |response| return response;
+fn handleSetSystemEnabled(app: *engine.App, allocator: std.mem.Allocator, id_val: std.json.Value, params: ?std.json.Value, enabled: bool) ![]u8 {
     const p = params orelse return writeError(allocator, id_val, -32602, "Missing system params");
     if (p != .object) return writeError(allocator, id_val, -32602, "Invalid system params");
     const name = p.object.get("name") orelse return writeError(allocator, id_val, -32602, "Missing system name");
@@ -350,7 +562,7 @@ fn handleSetSystemEnabled(service: *const RemoteInspectorService, app: *engine.A
     return writeResultOk(allocator, id_val);
 }
 
-fn handleMetrics(service: *const RemoteInspectorService, app: *engine.App, allocator: std.mem.Allocator, id_val: std.json.Value) ![]u8 {
+fn handleMetrics(service: *RemoteInspectorService, app: *engine.App, allocator: std.mem.Allocator, id_val: std.json.Value) ![]u8 {
     var entities: usize = 0;
     for (app.world.alive_flags.items) |alive| if (alive) {
         entities += 1;
@@ -363,12 +575,11 @@ fn handleMetrics(service: *const RemoteInspectorService, app: *engine.App, alloc
     try appendIdJson(&buf, allocator, id_val);
     try buf.appendSlice(allocator, ",\"result\":{\"entities\":");
     try buf.print(allocator, "{d},\"systems\":{d},\"requests_handled\":{d},\"read_only\":", .{ entities, systems, service.requests_handled });
-    try buf.appendSlice(allocator, if (service.read_only) "true}}" else "false}}");
+    try buf.appendSlice(allocator, if (service.permissions.isReadOnly()) "true}}" else "false}}");
     return buf.toOwnedSlice(allocator);
 }
 
-fn handleSimulation(service: *const RemoteInspectorService, app: *engine.App, allocator: std.mem.Allocator, id_val: std.json.Value, action: SimulationAction) ![]u8 {
-    if (try checkWritable(service, allocator, id_val)) |response| return response;
+fn handleSimulation(service: *RemoteInspectorService, app: *engine.App, allocator: std.mem.Allocator, id_val: std.json.Value, action: SimulationAction) ![]u8 {
     const integration = service.integration;
     const hooks = integration orelse return writeError(allocator, id_val, -32030, "Simulation control is not configured");
     const callback = hooks.simulation_control orelse return writeError(allocator, id_val, -32030, "Simulation control is not configured");
@@ -381,8 +592,14 @@ fn writeError(allocator: std.mem.Allocator, id_val: std.json.Value, code: i32, m
     errdefer buf.deinit(allocator);
     try buf.appendSlice(allocator, "{\"jsonrpc\":\"2.0\",\"id\":");
     try appendIdJson(&buf, allocator, id_val);
-    try buf.print(allocator, ",\"error\":{{\"code\":{d},\"message\":\"{s}\"}}}}", .{ code, msg });
+    try buf.print(allocator, ",\"error\":{{\"code\":{d},\"message\":", .{code});
+    try appendJsonString(&buf, allocator, msg);
+    try buf.appendSlice(allocator, "}}");
     return buf.toOwnedSlice(allocator);
+}
+
+fn handleListAllEntities(app: *engine.App, allocator: std.mem.Allocator, id_val: std.json.Value) ![]u8 {
+    return handleListEntities(app, allocator, id_val, null);
 }
 
 fn handleListEntities(app: *engine.App, allocator: std.mem.Allocator, id_val: std.json.Value, params: ?std.json.Value) ![]u8 {
@@ -528,7 +745,14 @@ fn jsonToU32(v: std.json.Value) ?u32 {
     return @intCast(v.integer);
 }
 
-fn handleSetField(service: *const RemoteInspectorService, app: *engine.App, allocator: std.mem.Allocator, id_val: std.json.Value, params: ?std.json.Value) ![]u8 {
+/// Accepts the number of an enum value, or its name when the schema lists names.
+fn enumValue(field: engine.reflection.FieldDescriptor, json: std.json.Value) ?u32 {
+    if (json != .string) return jsonToU32(json);
+    for (field.metadata.enum_values) |entry| if (std.mem.eql(u8, entry.name, json.string)) return entry.value;
+    return null;
+}
+
+fn handleSetField(service: *RemoteInspectorService, app: *engine.App, allocator: std.mem.Allocator, id_val: std.json.Value, params: ?std.json.Value) ![]u8 {
     const handle = parseEntityFromParams(params) orelse return writeError(allocator, id_val, -32602, "Invalid entity params");
     if (!app.world.isAlive(handle)) return writeError(allocator, id_val, -32001, "Entity not alive");
 
@@ -555,6 +779,13 @@ fn handleSetField(service: *const RemoteInspectorService, app: *engine.App, allo
         .i32_t => .{ .i32_t = jsonToI32(val_json) orelse return writeError(allocator, id_val, -32602, "Expected i32") },
         .u32_t => .{ .u32_t = jsonToU32(val_json) orelse return writeError(allocator, id_val, -32602, "Expected u32") },
         .f32_t => .{ .f32_t = jsonToF32(val_json) orelse return writeError(allocator, id_val, -32602, "Expected f32") },
+        .enum_u32_t => .{ .enum_u32_t = enumValue(fd, val_json) orelse return writeError(allocator, id_val, -32602, "Expected an enum value") },
+        .f64_t => .{ .f64_t = switch (val_json) {
+            .float => |v| v,
+            .integer => |v| @floatFromInt(v),
+            else => return writeError(allocator, id_val, -32602, "Expected f64"),
+        } },
+        .i64_t => .{ .i64_t = if (val_json == .integer) val_json.integer else return writeError(allocator, id_val, -32602, "Expected i64") },
         .vec3_t => blk: {
             if (val_json != .array or val_json.array.items.len != 3) return writeError(allocator, id_val, -32602, "Expected [3]f32");
             break :blk .{ .vec3_t = .{
@@ -571,7 +802,6 @@ fn handleSetField(service: *const RemoteInspectorService, app: *engine.App, allo
         const edit = hooks.edit_field orelse break :blk null;
         break :blk .{ .context = hooks.context, .edit = edit };
     };
-    if (service.read_only and edit_hook == null) return writeError(allocator, id_val, -32010, "Remote service is read-only");
     if (edit_hook) |h| {
         try h.edit(h.context, app, .{
             .entity = handle,
@@ -580,8 +810,12 @@ fn handleSetField(service: *const RemoteInspectorService, app: *engine.App, allo
             .value = typed_val,
         });
     } else {
-        const bytes = app.world.getRaw(handle, schema.component_type_id) orelse return writeError(allocator, id_val, -32004, "Component not present");
-        try engine.TypeRegistry.setField(schema, bytes, fd.name, typed_val);
+        const current = app.world.getRawConst(handle, schema.component_type_id) orelse return writeError(allocator, id_val, -32004, "Component not present");
+        // Write through the world, so change detection and hooks see the edit like any other.
+        const next = try allocator.dupe(u8, current);
+        defer allocator.free(next);
+        engine.TypeRegistry.setFieldChecked(schema, next, fd.name, typed_val) catch |err| return writeError(allocator, id_val, ErrorCode.invalid_params, @errorName(err));
+        try app.world.setRaw(handle, schema.component_type_id, next);
     }
 
     var buf = std.ArrayList(u8).empty;
@@ -637,14 +871,14 @@ const PanelJsonContext = struct {
     }
 };
 
-fn handleListPanels(integration: ?RemoteIntegration, app: *engine.App, allocator: std.mem.Allocator, id_val: std.json.Value) ![]u8 {
+fn handleListPanels(service: *RemoteInspectorService, app: *engine.App, allocator: std.mem.Allocator, id_val: std.json.Value) ![]u8 {
     var buf = std.ArrayList(u8).empty;
     errdefer buf.deinit(allocator);
     try buf.appendSlice(allocator, "{\"jsonrpc\":\"2.0\",\"id\":");
     try appendIdJson(&buf, allocator, id_val);
     try buf.appendSlice(allocator, ",\"result\":{\"panels\":[");
 
-    if (integration) |hooks| if (hooks.visit_panels) |visit_panels| {
+    if (service.integration) |hooks| if (hooks.visit_panels) |visit_panels| {
         var ctx = PanelJsonContext{ .buf = &buf, .allocator = allocator };
         try visit_panels(hooks.context, app, .{ .context = &ctx, .visit = PanelJsonContext.visit });
     };
@@ -717,7 +951,7 @@ fn appendLogRecord(buf: *std.ArrayList(u8), allocator: std.mem.Allocator, level:
 
 fn buildModule(raw_app: *anyopaque) !void {
     const app: *engine.App = @ptrCast(@alignCast(raw_app));
-    try app.resources.insert(RemoteInspectorService, .{});
+    try app.resources.insert(RemoteInspectorService, .init(app.allocator));
     const svc = app.resources.get(RemoteInspectorService).?;
     try app.services.register(.{
         .capability = "engine.remote",
@@ -732,7 +966,9 @@ fn buildModule(raw_app: *anyopaque) !void {
 
 fn stopModule(raw_app: *anyopaque) void {
     const app: *engine.App = @ptrCast(@alignCast(raw_app));
+    http.stop(app);
     _ = app.services.unregisterByOwner(MODULE_OWNER_ID);
+    if (app.resources.get(RemoteInspectorService)) |service| service.feeds.closeAll(app);
     _ = app.resources.remove(RemoteInspectorService);
 }
 
@@ -741,7 +977,7 @@ pub fn module() engine.Module {
     return .{
         .descriptor = .{
             .id = "official.remote",
-            .version = "0.2.0",
+            .version = version,
             .provides_capabilities = &.{"engine.remote/1"},
             .required_capabilities = &.{},
         },
