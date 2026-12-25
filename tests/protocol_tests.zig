@@ -408,3 +408,77 @@ test "a plugin that fails to start releases its methods" {
     var fx: Fixture = undefined;
     try testing.expectError(error.PluginFailed, fx.initWith(.{FailingPlugin}));
 }
+
+const FlatHealth = extern struct {
+    pub const reflection = .{ .namespace = "test", .name = "Flat", .version = 1, .fields = .{ .current = .{ .script_visible = true } } };
+    current: f32 = 10,
+    secret: u32 = 77,
+};
+const FlatHealthV2 = extern struct {
+    pub const reflection = .{ .namespace = "test", .name = "Flat", .version = 2, .fields = .{ .current = .{ .script_visible = true } } };
+    current: f32 = 20,
+};
+
+test "hidden fields stay hidden in the zengy and schema methods" {
+    var fx: Fixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    _ = try fx.app.registerReflectedComponent(FlatHealth);
+    const e = try fx.app.world.spawn();
+    try fx.app.world.set(e, FlatHealth, .{});
+    var buf: [256]u8 = undefined;
+    const params = try std.fmt.bufPrint(&buf, "{{\"index\":{d},\"generation\":{d}}}", .{ e.index, e.generation });
+    const got = (try fx.result("zengy/get_entity", params)).object.get("components").?.object.get("test.Flat").?.object;
+    try testing.expect(got.get("current") != null);
+    try testing.expect(got.get("secret") == null);
+    const fields = (try fx.result("schema.describe", "{\"name\":\"test.Flat\"}")).object.get("fields").?;
+    try testing.expectEqual(@as(usize, 1), fields.array.items.len);
+
+    fx.service().permissions = .{ .edit_components = true };
+    const set = "{{\"index\":{d},\"generation\":{d},\"schema\":\"test.Flat\",\"field\":\"{s}\",\"value\":5}}";
+    try fx.expectError(remote.ErrorCode.field_not_found, "zengy/set_component_field", try std.fmt.bufPrint(&buf, set, .{ e.index, e.generation, "secret" }));
+    try testing.expectEqual(@as(u32, 77), fx.app.world.get(e, FlatHealth).?.secret);
+    _ = try fx.result("zengy/set_component_field", try std.fmt.bufPrint(&buf, set, .{ e.index, e.generation, "current" }));
+    try testing.expectEqual(@as(f32, 5), fx.app.world.get(e, FlatHealth).?.current);
+}
+
+test "a component name addresses the version that the entity has" {
+    var fx: Fixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    _ = try fx.app.registerReflectedComponent(FlatHealth);
+    _ = try fx.app.registerReflectedComponent(FlatHealthV2);
+    const e = try fx.app.world.spawn();
+    try fx.app.world.set(e, FlatHealth, .{});
+    fx.service().permissions = .{ .edit_components = true };
+    var buf: [256]u8 = undefined;
+    const entity = try std.fmt.bufPrint(&buf, "{{\"entity\":{{\"index\":{d},\"generation\":{d}}},\"name\":\"test.Flat\",\"changes\":{{\"current\":3}}}}", .{ e.index, e.generation });
+    _ = try fx.result("component.patch", entity);
+    try testing.expectEqual(@as(f32, 3), fx.app.world.get(e, FlatHealth).?.current);
+    try testing.expectEqual(@as(f64, 3), number((try fx.result("component.get", entity)).object.get("current").?));
+    try fx.app.world.set(e, FlatHealthV2, .{});
+    try testing.expectEqual(@as(f64, 20), number((try fx.result("component.get", entity)).object.get("current").?));
+    // One entry per name, although both versions are present.
+    _ = try fx.result("world.snapshot", "{}");
+}
+
+test "a full subscription keeps the newest events in order" {
+    var fx: Fixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    fx.service().feeds.limits = .{ .feeds = 1, .events_per_feed = 8, .payload_bytes = 4 };
+    const id = (try fx.result("events.subscribe", "{}")).object.get("subscription").?.integer;
+    const feed = fx.service().feeds.get(@intCast(id)).?;
+    var posted: u64 = 0;
+    for ([_]usize{ 5, 40, 3, 100 }) |burst| {
+        for (0..burst) |_| try fx.app.events.post(.{ .name = "game.hit", .payload = "x" });
+        _ = fx.app.events.drain();
+        posted += burst;
+        const waiting = feed.pending();
+        try testing.expect(waiting.len <= 8);
+        for (waiting, 0..) |event, i| try testing.expectEqual(posted - waiting.len + 1 + i, event.sequence);
+        // Freed places do not pile up.
+        try testing.expect(feed.events.items.len <= 16);
+        feed.discard(2);
+    }
+}

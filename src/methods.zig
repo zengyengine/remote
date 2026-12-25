@@ -244,6 +244,7 @@ fn writeComponentNames(call: *Call, handle: engine.EntityHandle) !void {
     }
     for (call.app.introspection.list()) |*info| {
         if (info.kind != .component or call.app.types.getByName(info.name) != null) continue;
+        if (call.app.introspection.find(.component, info.name) != info) continue;
         if (call.app.introspection.exists(call.app, .{ .component = .{ .entity = handle, .name = info.name } })) try call.out.write(info.name);
     }
     try call.out.endArray();
@@ -255,6 +256,8 @@ fn writeComponentValues(call: *Call, handle: engine.EntityHandle) !void {
     try call.out.beginObject();
     for (call.app.introspection.list()) |*info| {
         if (info.kind != .component) continue;
+        // Versions of one type share the name, which addresses the version that the entity has.
+        if (call.app.introspection.find(.component, info.name) != info) continue;
         const target: engine.introspection.Target = .{ .component = .{ .entity = handle, .name = info.name } };
         if (!call.app.introspection.exists(call.app, target)) continue;
         try call.out.objectField(info.name);
@@ -423,7 +426,7 @@ pub fn componentPatch(_: ?*anyopaque, call: *Call) !void {
 }
 
 fn patch(call: *Call, target: engine.introspection.Target) !void {
-    const info = call.app.introspection.find(target, target.typeName()) orelse return call.fail(ErrorCode.type_not_found, "Type not found", .{});
+    const info = call.app.introspection.resolve(call.app, target) orelse return call.fail(ErrorCode.type_not_found, "Type not found", .{});
     const changes = try call.param("changes") orelse return call.fail(ErrorCode.invalid_params, "changes is required", .{});
     if (changes != .object) return call.fail(ErrorCode.invalid_params, "changes must map property paths to values", .{});
     const entries = try call.allocator.alloc(engine.reflection.patch.Entry, changes.object.count());
@@ -518,12 +521,12 @@ pub fn eventsSubscribe(_: ?*anyopaque, call: *Call) !void {
 pub fn eventsPoll(_: ?*anyopaque, call: *Call) !void {
     const id = try call.count("subscription", 0, std.math.maxInt(u64));
     const feed = call.service.feeds.get(id) orelse return call.fail(ErrorCode.value_not_present, "Subscription not found", .{});
-    const n: usize = @intCast(try call.count("limit", 100, feed.events.items.len));
+    const n: usize = @intCast(try call.count("limit", 100, feed.pending().len));
     try call.out.beginObject();
     try call.field("dropped", feed.dropped);
     try call.out.objectField("events");
     try call.out.beginArray();
-    for (feed.events.items[0..n]) |event| {
+    for (feed.pending()[0..n]) |event| {
         try call.out.beginObject();
         try call.field("sequence", event.sequence);
         try call.field("frame", event.frame);
@@ -534,7 +537,7 @@ pub fn eventsPoll(_: ?*anyopaque, call: *Call) !void {
         try call.out.endObject();
     }
     try call.out.endArray();
-    try call.field("remaining", feed.events.items.len - n);
+    try call.field("remaining", feed.pending().len - n);
     try call.out.endObject();
     feed.discard(n);
     feed.dropped = 0;

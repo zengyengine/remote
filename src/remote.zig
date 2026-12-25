@@ -473,8 +473,11 @@ fn handleDescribeSchema(app: *engine.App, allocator: std.mem.Allocator, id_val: 
     try appendJsonString(&buf, allocator, name.string);
     try buf.appendSlice(allocator, ",\"version\":");
     try buf.print(allocator, "{d},\"fields\":[", .{schema.version});
-    for (schema.fields, 0..) |field, index| {
-        if (index > 0) try buf.append(allocator, ',');
+    var first_field = true;
+    for (schema.fields) |field| {
+        if (!field.metadata.remote_visible) continue;
+        if (!first_field) try buf.append(allocator, ',');
+        first_field = false;
         try buf.appendSlice(allocator, "{\"name\":");
         try appendJsonString(&buf, allocator, field.name);
         try buf.appendSlice(allocator, ",\"type\":");
@@ -711,8 +714,11 @@ fn handleGetEntity(app: *engine.App, allocator: std.mem.Allocator, id_val: std.j
         defer allocator.free(full_name);
         try appendJsonString(&buf, allocator, full_name);
         try buf.appendSlice(allocator, ":{");
-        for (schema.fields, 0..) |f, fi| {
-            if (fi > 0) try buf.append(allocator, ',');
+        var first_field = true;
+        for (schema.fields) |f| {
+            if (!f.metadata.remote_visible) continue;
+            if (!first_field) try buf.append(allocator, ',');
+            first_field = false;
             try appendJsonString(&buf, allocator, f.name);
             try buf.append(allocator, ':');
             const fv = try engine.TypeRegistry.getField(schema.*, bytes, f.name);
@@ -767,7 +773,8 @@ fn handleSetField(service: *RemoteInspectorService, app: *engine.App, allocator:
 
     var field_desc: ?engine.reflection.FieldDescriptor = null;
     for (schema.fields) |fd| {
-        if (std.mem.eql(u8, fd.name, field_val.string)) {
+        // A hidden field answers like a missing one, so its name is not revealed either.
+        if (fd.metadata.remote_visible and std.mem.eql(u8, fd.name, field_val.string)) {
             field_desc = fd;
             break;
         }

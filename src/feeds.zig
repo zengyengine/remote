@@ -26,14 +26,17 @@ pub const FeedEvent = struct {
     }
 };
 
-/// Copies bus events for one client. The oldest event is dropped when it is full.
+/// Copies bus events for one client. When it is full, the oldest event is dropped.
 pub const Feed = struct {
     id: u64,
     allocator: std.mem.Allocator,
     app: *engine.App,
     limits: Limits,
     subscription: engine.events.SubscriptionId,
+    /// Storage of `pending`. The first `start` places were already freed; they are reused in bulk, so dropping an event
+    /// does not move the others.
     events: std.ArrayList(FeedEvent) = .empty,
+    start: usize = 0,
     next_sequence: u64 = 1,
     /// Events lost since the last poll.
     dropped: u64 = 0,
@@ -49,10 +52,9 @@ pub const Feed = struct {
     fn append(self: *Feed, event: engine.EventEnvelope) !void {
         const sequence = self.next_sequence;
         self.next_sequence += 1;
-        if (self.events.items.len >= self.limits.events_per_feed) {
-            if (self.events.items.len == 0) return error.FeedFull;
-            var oldest = self.events.orderedRemove(0);
-            oldest.deinit(self.allocator);
+        if (self.pending().len >= self.limits.events_per_feed) {
+            if (self.pending().len == 0) return error.FeedFull;
+            self.discard(1);
             self.dropped += 1;
         }
         try self.events.ensureUnusedCapacity(self.allocator, 1);
@@ -69,14 +71,23 @@ pub const Feed = struct {
         });
     }
 
+    /// Waiting events, oldest first. Valid until the feed receives or discards one.
+    pub fn pending(self: *const Feed) []const FeedEvent {
+        return self.events.items[self.start..];
+    }
+
     /// Frees the oldest `n` events after a client received them.
     pub fn discard(self: *Feed, n: usize) void {
-        for (self.events.items[0..n]) |*event| event.deinit(self.allocator);
-        self.events.replaceRangeAssumeCapacity(0, n, &.{});
+        for (self.events.items[self.start..][0..n]) |*event| event.deinit(self.allocator);
+        self.start += n;
+        // Moves at most as many events as were discarded since the last time, so the cost per event is constant.
+        if (self.start < self.events.items.len - self.start) return;
+        self.events.replaceRangeAssumeCapacity(0, self.start, &.{});
+        self.start = 0;
     }
 
     fn destroy(self: *Feed) void {
-        self.discard(self.events.items.len);
+        self.discard(self.pending().len);
         self.events.deinit(self.allocator);
         self.allocator.destroy(self);
     }

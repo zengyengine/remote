@@ -38,7 +38,7 @@ curl -s http://127.0.0.1:15702 -H "Authorization: Bearer $TOKEN" \
 | `simulation.*` | Pause, resume and step through the integration |
 | `schema.*`, `zengy/*` | Protocol of 0.2: flat schemas, entities, panels, focus and logs |
 
-Metrics and spans need the SDK's `observability` plugin. Reflected types need `App.registerInspectableComponent` or `App.registerReflectedResource`; only fields declared `script_visible` are shown. Flat schemas, as C plugins and scripts register them, declare no visibility and are shown in full.
+Metrics and spans need the SDK's `observability` plugin. Reflected types need `App.registerInspectableComponent` or `App.registerReflectedResource`; only fields declared `script_visible` are shown, in the methods of 0.2 as well. Flat schemas, as C plugins and scripts register them, declare no visibility and are shown in full.
 
 A plugin adds its own methods from its `start` hook with `remote.registerPluginMethod`. They are removed with the plugin.
 
@@ -47,6 +47,7 @@ A plugin adds its own methods from its `start` hook with `remote.registerPluginM
 - Clients can only read until the host sets `permissions`. Each kind of change has its own permission.
 - The service answers nothing in ReleaseFast and ReleaseSmall builds unless the host sets `enabled`. The HTTP transport also needs `allow_release` there.
 - The HTTP transport listens on 127.0.0.1 only. It refuses requests that carry an `Origin` header or name another host, so web pages cannot use it. Other programs on the machine can connect; set a `token` to keep them out. It has no encryption: do not forward the port to a network.
+- An HTTP client has `timeout_ms` to send its request and to read the answer. After that it is disconnected, so silent clients cannot occupy the few places. Connections are not limited per program: a local program that keeps reconnecting can still slow others down.
 - HTTP requests run between frames on the app's thread. Read methods can be expensive; the number per frame is limited.
 
 ## Changes in 0.3.0
@@ -54,4 +55,5 @@ A plugin adds its own methods from its `start` hook with `remote.registerPluginM
 - `RemoteInspectorService.read_only` is replaced by `permissions`. `setReadOnly(false)` grants everything, as before.
 - An edit hook no longer bypasses read-only mode. Grant `edit_components` to let edits reach it.
 - `zengy/set_component_field` applies the field rules of the schema and is refused while systems execute.
+- `schema.describe`, `zengy/get_entity` and `zengy/set_component_field` treat fields that are not `script_visible` as missing.
 - Failed requests never contain unescaped text, and unknown handler errors become error responses. Errors of an edit hook are still returned to the caller of `handleRequest`; the HTTP transport answers them with status 500.
