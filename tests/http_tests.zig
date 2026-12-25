@@ -188,3 +188,43 @@ test "release builds expose nothing unless the host asks for it" {
     try testing.expectEqual(checked, service.enabled);
     if (!checked) try testing.expectError(error.RemoteDisabledInRelease, remote.http.start(&fx.app, .{ .port = 0 }));
 }
+
+const SilentClient = struct {
+    fn run(io: std.Io, port: u16, prefix: []const u8, stop: *std.Io.Event, opened: *std.atomic.Value(u32)) std.Io.Cancelable!void {
+        const address: std.Io.net.IpAddress = .{ .ip4 = .loopback(port) };
+        const stream = address.connect(io, .{ .mode = .stream }) catch return;
+        defer stream.close(io);
+        var out: [256]u8 = undefined;
+        var writer = stream.writer(io, &out);
+        writer.interface.writeAll(prefix) catch return;
+        writer.interface.flush() catch return;
+        _ = opened.fetchAdd(1, .monotonic);
+        stop.wait(io) catch return;
+    }
+};
+
+test "clients that stop halfway lose their place" {
+    var fx: Fixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    fx.app.resources.get(remote.RemoteInspectorService).?.enabled = true;
+    const server = try remote.http.start(&fx.app, .{ .port = 0, .token = "secret", .timeout_ms = 200, .allow_release = true, .allocator = testing.allocator });
+    const io = fx.threaded.io();
+    var stop: std.Io.Event = .unset;
+    var opened: std.atomic.Value(u32) = .init(0);
+    var group: std.Io.Group = .init;
+    defer group.cancel(io);
+    const head = "POST / HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret\r\nContent-Length: 90\r\n\r\nhalf";
+    for ([_][]const u8{ "", "", "POST", "POST", head, head, head, head }) |prefix| try group.concurrent(io, SilentClient.run, .{ io, server.port(), prefix, &stop, &opened });
+    while (opened.load(.monotonic) < 8) try io.sleep(.fromMilliseconds(1), .awake);
+    var waited: u32 = 0;
+    while (server.connections.load(.acquire) > 0) : (waited += 1) {
+        if (waited > 5000) return error.SilentClientsKeepTheirPlace;
+        try io.sleep(.fromMilliseconds(1), .awake);
+    }
+    var buffer: [512]u8 = undefined;
+    const request = try httpRequest(&buffer, "POST", "Host: localhost\r\nAuthorization: Bearer secret\r\n", discover_body);
+    // The silent clients are still connected on their side.
+    _ = try fx.expect(server, true, request, "HTTP/1.1 200");
+    stop.set(io);
+}

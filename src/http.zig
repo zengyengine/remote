@@ -26,7 +26,8 @@ pub const Config = struct {
     allow_release: bool = false,
     /// Connections served at the same time. More are closed at once.
     max_connections: u32 = 8,
-    /// Longest time that a request waits for the app's next frame.
+    /// Longest time that each step of a connection may take: receiving the request, waiting for the app's next frame,
+    /// and sending the response. A client that stays silent is disconnected after it.
     timeout_ms: u32 = 5000,
     /// Requests answered per frame, so that a client cannot stall the app. Others wait for the next one.
     requests_per_frame: u32 = 32,
@@ -95,26 +96,76 @@ pub const Server = struct {
         var writer = stream.writer(io, &out_buffer);
         var server: std.http.Server = .init(&reader.interface, &writer.interface);
         // One request per connection keeps idle clients from holding a place.
-        var request = server.receiveHead() catch return;
-        self.answer(&request) catch return;
+        self.answer(&server) catch |err| switch (err) {
+            error.Canceled => return error.Canceled,
+            else => return,
+        };
     }
 
-    fn answer(self: *Server, request: *std.http.Server.Request) !void {
-        if (self.reject(request)) |status| return respond(request, status, "");
-        const length = request.head.content_length orelse return respond(request, .length_required, "");
-        if (length > self.max_request_bytes) return respond(request, .payload_too_large, "");
-
-        const body = try self.allocator.alloc(u8, @intCast(length));
+    fn answer(self: *Server, server: *std.http.Server) !void {
+        var request: std.http.Server.Request = undefined;
+        const body = switch (try self.withDeadline(receive, .{ self, server, &request })) {
+            .body => |body| body,
+            .refused => |status| return self.withDeadline(respond, .{ &request, status, "" }),
+        };
         defer self.allocator.free(body);
-        var body_buffer: [1024]u8 = undefined;
-        const body_reader = try request.readerExpectContinue(&body_buffer);
-        try body_reader.readSliceAll(body);
 
         var exchange: Exchange = .{ .request = body };
         try self.wait(&exchange);
         defer if (exchange.response) |response| self.allocator.free(response);
-        const response = exchange.response orelse return respond(request, if (exchange.failed) .internal_server_error else .gateway_timeout, "");
-        try respond(request, .ok, response);
+        const response = exchange.response orelse
+            return self.withDeadline(respond, .{ &request, if (exchange.failed) .internal_server_error else .gateway_timeout, "" });
+        try self.withDeadline(respond, .{ &request, .ok, response });
+    }
+
+    const Received = union(enum) {
+        /// Owned by the caller.
+        body: []u8,
+        /// Status for a request that never reaches the app.
+        refused: std.http.Status,
+    };
+
+    fn receive(self: *Server, server: *std.http.Server, request: *std.http.Server.Request) anyerror!Received {
+        request.* = try server.receiveHead();
+        if (self.reject(request)) |status| return .{ .refused = status };
+        const length = request.head.content_length orelse return .{ .refused = .length_required };
+        if (length > self.max_request_bytes) return .{ .refused = .payload_too_large };
+
+        const body = try self.allocator.alloc(u8, @intCast(length));
+        errdefer self.allocator.free(body);
+        var body_buffer: [1024]u8 = undefined;
+        const body_reader = try request.readerExpectContinue(&body_buffer);
+        try body_reader.readSliceAll(body);
+        return .{ .body = body };
+    }
+
+    /// Runs a step that blocks on the client. After `Config.timeout_ms` the step is canceled and fails, so a client that
+    /// neither sends nor reads cannot keep its place.
+    fn withDeadline(self: *Server, comptime step: anytype, args: std.meta.ArgsTuple(@TypeOf(step))) !StepResult(step) {
+        const io = self.threaded.io();
+        const Step = struct {
+            fn run(step_args: std.meta.ArgsTuple(@TypeOf(step)), step_io: std.Io, done: *std.Io.Event) anyerror!StepResult(step) {
+                defer done.set(step_io);
+                return @call(.auto, step, step_args);
+            }
+        };
+        var done: std.Io.Event = .unset;
+        var running_step = try io.concurrent(Step.run, .{ args, io, &done });
+        done.waitTimeout(io, self.timeout()) catch |err| {
+            // The step may have finished in the meantime. Its result is then as good as any, and may own memory.
+            const result = running_step.cancel(io);
+            if (err == error.Canceled) io.recancel();
+            return result;
+        };
+        return running_step.await(io);
+    }
+
+    fn StepResult(comptime step: anytype) type {
+        return @typeInfo(@typeInfo(@TypeOf(step)).@"fn".return_type.?).error_union.payload;
+    }
+
+    fn timeout(self: *const Server) std.Io.Timeout {
+        return .{ .duration = .{ .raw = .fromMilliseconds(self.config.timeout_ms), .clock = .awake } };
     }
 
     /// Status for a request that never reaches the app, or null when it may.
@@ -147,8 +198,7 @@ pub const Server = struct {
             defer self.mutex.unlock(io);
             try self.waiting.append(self.allocator, exchange);
         }
-        const timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(self.config.timeout_ms), .clock = .awake } };
-        const result = exchange.done.waitTimeout(io, timeout);
+        const result = exchange.done.waitTimeout(io, self.timeout());
         result catch {
             self.mutex.lockUncancelable(io);
             const queued = for (self.waiting.items, 0..) |other, i| {
@@ -195,7 +245,7 @@ const Holder = struct {
     server: *Server,
 };
 
-fn respond(request: *std.http.Server.Request, status: std.http.Status, body: []const u8) !void {
+fn respond(request: *std.http.Server.Request, status: std.http.Status, body: []const u8) anyerror!void {
     try request.respond(body, .{
         .status = status,
         .keep_alive = false,
