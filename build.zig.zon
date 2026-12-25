@@ -6,7 +6,7 @@
     .dependencies = .{
         .zengy = .{
             .url = "git+https://github.com/zengyengine/zengy#57970429d39621d1a1a6981bfcb814c5f44d9cc8",
-            .hash = "",
+            .hash = "zengy-0.4.0-QXZEGj1JrgPGXPLlAJ2hGTcBw3Z4YJEvJ3I18jwbg_I1",
             .lazy = true,
         },
     },
